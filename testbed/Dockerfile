@@ -1,0 +1,12 @@
+FROM python:3.12-slim
+
+WORKDIR /workspace
+
+RUN pip install --no-cache-dir pytest
+
+COPY plugin /opt/flakelab/plugin
+ENV PYTHONPATH=/opt/flakelab/plugin
+
+COPY testbed /workspace
+
+CMD ["pytest", "-q"]

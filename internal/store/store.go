@@ -354,6 +354,100 @@ FROM runs WHERE id = ?
 	return r, nil
 }
 
+// ListRuns returns recent runs ordered newest first.
+func (s *Store) ListRuns(ctx context.Context, limit int) ([]Run, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, created_at, repo_dir, command, hash_seed, git_sha, status, metadata_json
+FROM runs ORDER BY created_at DESC, id DESC LIMIT ?
+`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list runs: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Run
+	for rows.Next() {
+		var r Run
+		var createdAt string
+		if err := rows.Scan(&r.ID, &createdAt, &r.RepoDir, &r.Command, &r.HashSeed, &r.GitSHA, &r.Status, &r.MetadataJSON); err != nil {
+			return nil, fmt.Errorf("store: scan run: %w", err)
+		}
+		r.CreatedAt = parseTime(createdAt)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListExperiments returns recent experiments (optionally filtered by runID) ordered newest first.
+func (s *Store) ListExperiments(ctx context.Context, runID string, limit int) ([]Experiment, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	query := `
+SELECT id, run_id, victim_nodeid, order_json, order_hash, kind, hash_seed, env_json,
+       reproduced, trials, failure_kind, exit_code, saw_finish, duration_ms, created_at
+FROM experiments`
+	var args []any
+	if runID != "" {
+		query += ` WHERE run_id = ?`
+		args = append(args, runID)
+	}
+	query += ` ORDER BY created_at DESC, id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list experiments: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Experiment
+	for rows.Next() {
+		var (
+			exp        Experiment
+			orderJSON  string
+			envJSON    string
+			reproduced int
+			sawFinish  int
+			createdAt  string
+		)
+		if err := rows.Scan(
+			&exp.ID, &exp.RunID, &exp.VictimNodeID, &orderJSON, &exp.OrderHash,
+			&exp.Kind, &exp.HashSeed, &envJSON, &reproduced, &exp.Trials,
+			&exp.FailureKind, &exp.ExitCode, &sawFinish, &exp.DurationMS, &createdAt,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan experiment: %w", err)
+		}
+		exp.Reproduced = reproduced != 0
+		exp.SawFinish = sawFinish != 0
+		exp.CreatedAt = parseTime(createdAt)
+		_ = json.Unmarshal([]byte(orderJSON), &exp.Order)
+		_ = json.Unmarshal([]byte(envJSON), &exp.Env)
+		out = append(out, exp)
+	}
+	return out, rows.Err()
+}
+
+// ExpireQuarantine marks active quarantine entries whose expires_at timestamp is
+// in the past (<= now) as "expired" and returns how many rows were updated.
+func (s *Store) ExpireQuarantine(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	res, err := s.db.ExecContext(ctx, `
+UPDATE quarantine
+SET status = 'expired'
+WHERE status = 'active' AND expires_at != '' AND expires_at <= ?
+`, formatTime(now))
+	if err != nil {
+		return 0, fmt.Errorf("store: expire quarantine: %w", err)
+	}
+	return res.RowsAffected()
+}
+
 // SaveExperiment inserts or updates an experiment record.
 func (s *Store) SaveExperiment(ctx context.Context, exp Experiment) error {
 	if exp.ID == "" {
