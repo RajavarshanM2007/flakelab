@@ -1,0 +1,190 @@
+name: "flakelab"
+description: "Diagnose flaky pytest tests with controlled experiments, order-preserving delta debugging, and replayable SQLite history."
+
+inputs:
+  victim:
+    description: "Pytest nodeid of the suspected flaky test (e.g. test_env_leak.py::test_victim_env_clean)."
+    required: true
+  workdir:
+    description: "Path to the target pytest repository directory."
+    required: false
+    default: "."
+  budget:
+    description: "Maximum ddmin oracle evaluations (0 = unlimited)."
+    required: false
+    default: "30"
+  sandbox:
+    description: "Sandbox backend: local or docker."
+    required: false
+    default: "local"
+  cpus:
+    description: "CPU quota for Stage 3 docker throttling."
+    required: false
+    default: "0.25"
+  memory:
+    description: "Optional Docker memory cap (e.g. 512m)."
+    required: false
+    default: ""
+  image:
+    description: "Docker image name (required when sandbox is docker)."
+    required: false
+    default: ""
+  trials:
+    description: "Trials per control/isolation stage."
+    required: false
+    default: "6"
+  db-path:
+    description: "SQLite database path to restore and cache across runs."
+    required: false
+    default: "flakelab.db"
+  python:
+    description: "Python executable used to invoke pytest."
+    required: false
+    default: "python3"
+  hashseed:
+    description: "Pinned PYTHONHASHSEED value."
+    required: false
+    default: "0"
+  cache-key-prefix:
+    description: "Prefix for the GitHub Actions SQLite cache key."
+    required: false
+    default: "flakelab-db"
+  report-path:
+    description: "Output path for the Markdown PR report artifact."
+    required: false
+    default: "flakelab-report.md"
+
+outputs:
+  verdict:
+    description: "Classified verdict (order-dependent, cpu-sensitive, network-dependent, brittle, broken, or unexplained)."
+    value: ${{ steps.diagnose.outputs.verdict }}
+  replay-id:
+    description: "Experiment ID suitable for `flakelab replay <id>`."
+    value: ${{ steps.diagnose.outputs.replay_id }}
+  report-path:
+    description: "Path to the generated Markdown report."
+    value: ${{ inputs.report-path }}
+
+# Safe fork PR pattern:
+#   1. Run this action on `pull_request` (unprivileged token, NO secrets).
+#      It writes Markdown/JSON report files and uploads them as an artifact.
+#   2. Never use `pull_request_target` to run untrusted PR test code.
+#   3. To post a PR comment on fork PRs, add a separate `workflow_run` workflow
+#      that downloads the artifact, redacts/sanitizes untrusted output (e.g.
+#      strips tokens/secrets and escapes mentions), and posts via github-script.
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ github.action_path }}/../go.mod
+        cache: false
+
+    - name: Restore flakelab SQLite DB cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ inputs.db-path }}
+        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          ${{ inputs.cache-key-prefix }}-${{ runner.os }}-
+
+    - name: Build flakelab CLI
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ github.action_path }}/..
+      run: |
+        set -euo pipefail
+        go -C "$ACTION_ROOT" build -o "${RUNNER_TEMP}/flakelab" ./cmd/flakelab
+
+    - name: Run flakelab diagnosis
+      id: diagnose
+      shell: bash
+      env:
+        FLAKELAB_BIN: ${{ runner.temp }}/flakelab
+        FLAKELAB_VICTIM: ${{ inputs.victim }}
+        FLAKELAB_WORKDIR: ${{ inputs.workdir }}
+        FLAKELAB_BUDGET: ${{ inputs.budget }}
+        FLAKELAB_SANDBOX: ${{ inputs.sandbox }}
+        FLAKELAB_CPUS: ${{ inputs.cpus }}
+        FLAKELAB_MEMORY: ${{ inputs.memory }}
+        FLAKELAB_IMAGE: ${{ inputs.image }}
+        FLAKELAB_TRIALS: ${{ inputs.trials }}
+        FLAKELAB_DB: ${{ inputs.db-path }}
+        FLAKELAB_PYTHON: ${{ inputs.python }}
+        FLAKELAB_HASHSEED: ${{ inputs.hashseed }}
+        FLAKELAB_PLUGIN_DIR: ${{ github.action_path }}/../plugin
+        FLAKELAB_REPORT_MD: ${{ inputs.report-path }}
+        FLAKELAB_REPORT_JSON: flakelab-report.json
+      run: |
+        set -euo pipefail
+
+        args=(
+          run "$FLAKELAB_VICTIM"
+          --workdir "$FLAKELAB_WORKDIR"
+          --budget "$FLAKELAB_BUDGET"
+          --sandbox "$FLAKELAB_SANDBOX"
+          --cpus "$FLAKELAB_CPUS"
+          --trials "$FLAKELAB_TRIALS"
+          --db "$FLAKELAB_DB"
+          --python "$FLAKELAB_PYTHON"
+          --plugin-dir "$FLAKELAB_PLUGIN_DIR"
+          --hashseed "$FLAKELAB_HASHSEED"
+        )
+        if [[ -n "$FLAKELAB_MEMORY" ]]; then
+          args+=(--memory "$FLAKELAB_MEMORY")
+        fi
+        if [[ "$FLAKELAB_SANDBOX" == "docker" ]]; then
+          args+=(--image "$FLAKELAB_IMAGE")
+        fi
+
+        "$FLAKELAB_BIN" "${args[@]}" --json > "$FLAKELAB_REPORT_JSON"
+
+        verdict="$("$FLAKELAB_PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("verdict",""))' "$FLAKELAB_REPORT_JSON")"
+        replay_id="$("$FLAKELAB_PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("replay_id",""))' "$FLAKELAB_REPORT_JSON")"
+
+        echo "verdict=${verdict}" >> "$GITHUB_OUTPUT"
+        echo "replay_id=${replay_id}" >> "$GITHUB_OUTPUT"
+
+        # Render Markdown report by reusing the saved JSON fields or a second lightweight replay is unnecessary;
+        # generate Markdown via a clean summary using the JSON report.
+        "$FLAKELAB_PYTHON" - "$FLAKELAB_REPORT_JSON" "$FLAKELAB_REPORT_MD" <<'PY'
+        import json, sys
+        data = json.load(open(sys.argv[1], encoding="utf-8"))
+        lines = [
+            f"### flakelab diagnosis: `{data.get('verdict', 'unknown')}`",
+            "",
+            f"- **Victim:** `{data.get('victim_nodeid', '')}`",
+            f"- **Evidence:** {data.get('evidence', '')}",
+        ]
+        if data.get("reason"):
+            lines.append(f"- **Detail:** {data['reason']}")
+        if data.get("guilty_files"):
+            files = ", ".join(f"`{f}`" for f in data["guilty_files"])
+            lines.append(f"- **Guilty file(s):** {files}")
+        if data.get("polluters"):
+            polluters = ", ".join(f"`{p}`" for p in data["polluters"])
+            lines.append(f"- **Minimal confirmed polluter set:** {polluters}")
+        if data.get("stages"):
+            lines.extend(["", "| Stage | Sandbox | Failures | Rate | 95% Wilson CI |", "| --- | --- | --- | --- | --- |"])
+            for st in data["stages"]:
+                lines.append(
+                    f"| `{st['stage']}` | `{st['sandbox']}` | {st['failures']}/{st['trials']} | "
+                    f"{st['repro_rate']*100:.0f}% | [{st['ci_low']*100:.0f}%, {st['ci_high']*100:.0f}%] |"
+                )
+        if data.get("replay_command"):
+            lines.extend(["", "**Replay:**", "```sh", data["replay_command"], "```"])
+        with open(sys.argv[2], "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        PY
+
+    - name: Upload redacted report artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: flakelab-report
+        path: |
+          ${{ inputs.report-path }}
+          flakelab-report.json
+        if-no-files-found: warn
+        retention-days: 14

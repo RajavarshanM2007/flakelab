@@ -1,0 +1,26 @@
+# Compiled binaries
+/flakelab
+/flakelab.exe
+*.exe
+*.out
+*.test
+
+# Local SQLite databases
+*.db
+*.db-wal
+*.db-shm
+
+# Python / pytest caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+
+# Action / report artifacts
+flakelab-report.md
+flakelab-report.json
+
+# OS / editor files
+.DS_Store
+Thumbs.db
