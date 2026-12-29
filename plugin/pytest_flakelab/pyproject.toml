@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pytest-flakelab"
+version = "0.1.0"
+description = "Deterministic ordering and JSONL phase-event reporter plugin for flakelab."
+requires-python = ">=3.9"
+dependencies = ["pytest>=7.0"]
+
+[project.entry-points.pytest11]
+flakelab = "pytest_flakelab.plugin"
+
+[tool.setuptools.packages.find]
+where = [".."]
+include = ["pytest_flakelab*"]
