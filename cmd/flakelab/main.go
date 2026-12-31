@@ -23,16 +23,23 @@ import (
 	"github.com/RajavarshanM2007/flakelab/internal/store"
 )
 
-const defaultDBPath = "flakelab.db"
+const (
+	defaultDBPath          = "flakelab.db"
+	defaultPythonBin       = "python3"
+	defaultContainerPython = "python3"
+)
 
 type cliDeps struct {
-	runnerFactory func(pythonBin, pluginDir string) battery.TestRunner
-	collector     func(ctx context.Context, pythonBin, pluginDir, workDir string) ([]string, error)
+	runnerFactory          func(pythonBin, pluginDir string) battery.TestRunner
+	containerRunnerFactory func(pythonBin, containerPythonBin, pluginDir string) battery.TestRunner
+	collector              func(ctx context.Context, pythonBin, pluginDir, workDir string) ([]string, error)
+	dockerCollector        func(ctx context.Context, dk *sandbox.Docker, containerPythonBin, pluginDir, workDir string) ([]string, error)
 }
 
 func defaultDeps() cliDeps {
 	return cliDeps{
-		runnerFactory: battery.NewPytestRunner,
+		runnerFactory:          battery.NewPytestRunner,
+		containerRunnerFactory: battery.NewPytestRunnerWithContainer,
 		collector: func(ctx context.Context, pythonBin, pluginDir, workDir string) ([]string, error) {
 			a := pytest.New(pythonBin, pluginDir)
 			return a.Collect(ctx, adapter.CollectRequest{
@@ -40,7 +47,50 @@ func defaultDeps() cliDeps {
 				Diagnostic: true,
 			})
 		},
+		dockerCollector: func(ctx context.Context, dk *sandbox.Docker, containerPythonBin, pluginDir, workDir string) ([]string, error) {
+			if containerPythonBin == "" {
+				containerPythonBin = defaultContainerPython
+			}
+			a := pytest.New(containerPythonBin, pluginDir)
+			if pluginDir != "" {
+				a.ContainerPluginDir = sandbox.DefaultPluginMountPath
+			}
+			a.Runner = func(ctx context.Context, spec pytest.CommandSpec) pytest.CommandOutput {
+				env := make([]string, 0, 2)
+				for _, entry := range spec.Env {
+					if strings.HasPrefix(entry, "PYTHONHASHSEED=") || strings.HasPrefix(entry, "PYTHONPATH=") {
+						env = append(env, entry)
+					}
+				}
+				res, err := dk.Exec(ctx, sandbox.ExecRequest{
+					Command: spec.Name,
+					Args:    spec.Args,
+					WorkDir: spec.WorkDir,
+					Env:     env,
+				})
+				if err != nil && res.Err == nil {
+					res.Err = err
+				}
+				return pytest.CommandOutput{
+					Stdout:   res.Stdout,
+					Stderr:   res.Stderr,
+					ExitCode: res.ExitCode,
+					Err:      res.Err,
+				}
+			}
+			return a.Collect(ctx, adapter.CollectRequest{
+				WorkDir:    workDir,
+				Diagnostic: true,
+			})
+		},
 	}
+}
+
+func (d cliDeps) makeRunner(pythonBin, containerPythonBin, pluginDir string) battery.TestRunner {
+	if d.containerRunnerFactory != nil {
+		return d.containerRunnerFactory(pythonBin, containerPythonBin, pluginDir)
+	}
+	return d.runnerFactory(pythonBin, pluginDir)
 }
 
 func main() {
@@ -91,9 +141,10 @@ Run flags:
   --markdown           Output report as Markdown (PR comment format)
   --db <path>          SQLite database path (default: flakelab.db)
   --workdir <dir>      Target pytest repository directory (default: .)
-  --prefix-file <path> File listing ordered prefix nodeids (optional; auto-collects otherwise)
-  --python <bin>       Python executable (default: python3)
-  --plugin-dir <dir>   Path containing pytest_flakelab package (auto-detected)
+  --prefix-file <path>      File listing ordered prefix nodeids (optional; auto-collects otherwise)
+  --python <bin>            Host Python executable for local runs (default: python3)
+  --container-python <bin>  Python executable inside Docker containers (default: python3)
+  --plugin-dir <dir>        Path containing pytest_flakelab package (auto-detected)
   --trials <n>         Trials per stage (default: 6)
   --timeout <dur>      Per-run timeout (e.g. 60s)
   --hashseed <seed>    Pinned PYTHONHASHSEED (default: 0)
@@ -114,18 +165,19 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer, deps c
 		asMarkdown = fs.Bool("markdown", false, "output Markdown report")
 		dbPath     = fs.String("db", defaultDBPath, "SQLite database path")
 		workDir    = fs.String("workdir", ".", "target test repository directory")
-		prefixFile = fs.String("prefix-file", "", "optional file containing ordered prefix nodeids")
-		pythonBin  = fs.String("python", "python3", "python executable")
-		pluginDir  = fs.String("plugin-dir", "", "directory containing pytest_flakelab")
-		trials     = fs.Int("trials", 6, "trials per control/isolation stage")
-		timeoutStr = fs.String("timeout", "60s", "per-trial timeout duration")
-		hashSeed   = fs.String("hashseed", "0", "pinned PYTHONHASHSEED")
+		prefixFile      = fs.String("prefix-file", "", "optional file containing ordered prefix nodeids")
+		pythonBin       = fs.String("python", defaultPythonBin, "host python executable for local runs")
+		containerPython = fs.String("container-python", defaultContainerPython, "python executable inside docker containers")
+		pluginDir       = fs.String("plugin-dir", "", "directory containing pytest_flakelab")
+		trials          = fs.Int("trials", 6, "trials per control/isolation stage")
+		timeoutStr      = fs.String("timeout", "60s", "per-trial timeout duration")
+		hashSeed        = fs.String("hashseed", "0", "pinned PYTHONHASHSEED")
 	)
 
 	flagArgs, posArgs := reorderArgs(args, map[string]bool{
 		"budget": true, "sandbox": true, "cpus": true, "memory": true, "image": true,
 		"db": true, "workdir": true, "prefix-file": true, "python": true,
-		"plugin-dir": true, "trials": true, "timeout": true, "hashseed": true,
+		"container-python": true, "plugin-dir": true, "trials": true, "timeout": true, "hashseed": true,
 	})
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
@@ -160,6 +212,20 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer, deps c
 	}
 	resolvedPluginDir := detectPluginDir(*pluginDir, absWorkDir)
 
+	var dockerSB *sandbox.Docker
+	var controlSB, cpuSB, netSB sandbox.Sandbox
+	if *sbMode == "docker" {
+		dockerSB = sandbox.NewDocker(sandbox.DockerConfig{
+			Image:     *image,
+			PluginDir: resolvedPluginDir,
+		})
+		controlSB = dockerSB
+		cpuSB = dockerSB
+		netSB = dockerSB
+	} else {
+		controlSB = sandbox.NewLocal()
+	}
+
 	var prefix []string
 	if *prefixFile != "" {
 		prefix, err = readNodeIDFile(*prefixFile)
@@ -168,7 +234,12 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer, deps c
 			return 1
 		}
 	} else {
-		collected, err := deps.collector(ctx, *pythonBin, resolvedPluginDir, absWorkDir)
+		var collected []string
+		if dockerSB != nil && deps.dockerCollector != nil {
+			collected, err = deps.dockerCollector(ctx, dockerSB, *containerPython, resolvedPluginDir, absWorkDir)
+		} else {
+			collected, err = deps.collector(ctx, *pythonBin, resolvedPluginDir, absWorkDir)
+		}
 		if err != nil {
 			fmt.Fprintf(stderr, "flakelab run: collect tests: %v\n", err)
 			return 1
@@ -183,21 +254,8 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer, deps c
 	}
 	defer db.Close()
 
-	var controlSB, cpuSB, netSB sandbox.Sandbox
-	if *sbMode == "docker" {
-		dk := sandbox.NewDocker(sandbox.DockerConfig{
-			Image:     *image,
-			PluginDir: resolvedPluginDir,
-		})
-		controlSB = dk
-		cpuSB = dk
-		netSB = dk
-	} else {
-		controlSB = sandbox.NewLocal()
-	}
-
 	b := &battery.Battery{
-		Runner:         deps.runnerFactory(*pythonBin, resolvedPluginDir),
+		Runner:         deps.makeRunner(*pythonBin, *containerPython, resolvedPluginDir),
 		ControlSandbox: controlSB,
 		CPUSandbox:     cpuSB,
 		NetSandbox:     netSB,
@@ -205,16 +263,19 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer, deps c
 	}
 
 	res, err := b.Diagnose(ctx, victim, prefix, battery.Config{
-		WorkDir:     absWorkDir,
-		HashSeed:    *hashSeed,
-		AloneTrials: *trials,
-		CPUTrials:   *trials,
-		NetTrials:   *trials,
-		CPUQuota:    *cpus,
-		MemoryLimit: *memory,
-		Timeout:     timeout,
-		DDMinBudget: *budget,
-		Diagnostic:  true,
+		WorkDir:            absWorkDir,
+		HashSeed:           *hashSeed,
+		PythonBin:          *pythonBin,
+		ContainerPythonBin: *containerPython,
+		DockerImage:        *image,
+		AloneTrials:        *trials,
+		CPUTrials:          *trials,
+		NetTrials:          *trials,
+		CPUQuota:           *cpus,
+		MemoryLimit:        *memory,
+		Timeout:            timeout,
+		DDMinBudget:        *budget,
+		Diagnostic:         true,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "flakelab run: %v\n", err)
@@ -241,16 +302,17 @@ func cmdReplay(ctx context.Context, args []string, stdout, stderr io.Writer, dep
 	fs.SetOutput(stderr)
 
 	var (
-		dbPath     = fs.String("db", defaultDBPath, "SQLite database path")
-		pythonBin  = fs.String("python", "python3", "python executable")
-		pluginDir  = fs.String("plugin-dir", "", "directory containing pytest_flakelab")
-		image      = fs.String("image", "", "docker image (if replaying a docker experiment)")
-		workDir    = fs.String("workdir", "", "override saved workdir")
-		asJSON     = fs.Bool("json", false, "output replay result as JSON")
-		asMarkdown = fs.Bool("markdown", false, "output replay result as Markdown")
+		dbPath          = fs.String("db", defaultDBPath, "SQLite database path")
+		pythonBin       = fs.String("python", "", "host python executable override (defaults to recorded run value)")
+		containerPython = fs.String("container-python", "", "container python executable override (defaults to recorded run value or python3)")
+		pluginDir       = fs.String("plugin-dir", "", "directory containing pytest_flakelab")
+		image           = fs.String("image", "", "docker image (if replaying a docker experiment)")
+		workDir         = fs.String("workdir", "", "override saved workdir")
+		asJSON          = fs.Bool("json", false, "output replay result as JSON")
+		asMarkdown      = fs.Bool("markdown", false, "output replay result as Markdown")
 	)
 	flagArgs, posArgs := reorderArgs(args, map[string]bool{
-		"db": true, "python": true, "plugin-dir": true, "image": true, "workdir": true,
+		"db": true, "python": true, "container-python": true, "plugin-dir": true, "image": true, "workdir": true,
 	})
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
@@ -285,33 +347,67 @@ func cmdReplay(ctx context.Context, args []string, stdout, stderr io.Writer, dep
 			return 1
 		}
 	}
+	var savedCfg battery.Config
+	if raw := rec.Experiment.Env["flakelab_config"]; raw != "" {
+		_ = json.Unmarshal([]byte(raw), &savedCfg)
+	}
+
 	resolvedWorkDir := *workDir
 	if resolvedWorkDir == "" {
-		var savedCfg battery.Config
-		if raw := rec.Experiment.Env["flakelab_config"]; raw != "" {
-			_ = json.Unmarshal([]byte(raw), &savedCfg)
-		}
 		resolvedWorkDir = savedCfg.WorkDir
 	}
 	if resolvedWorkDir == "" {
 		resolvedWorkDir = "."
 	}
+	if abs, err := filepath.Abs(resolvedWorkDir); err == nil {
+		resolvedWorkDir = abs
+	}
 	resolvedPluginDir := detectPluginDir(*pluginDir, resolvedWorkDir)
+
+	resolvedPython := *pythonBin
+	if resolvedPython == "" {
+		resolvedPython = savedCfg.PythonBin
+	}
+	if resolvedPython == "" {
+		resolvedPython = rec.Experiment.Env["flakelab_python"]
+	}
+	if resolvedPython == "" {
+		resolvedPython = defaultPythonBin
+	}
+
+	resolvedContainerPython := *containerPython
+	if resolvedContainerPython == "" {
+		resolvedContainerPython = savedCfg.ContainerPythonBin
+	}
+	if resolvedContainerPython == "" {
+		resolvedContainerPython = rec.Experiment.Env["flakelab_container_python"]
+	}
+	if resolvedContainerPython == "" {
+		resolvedContainerPython = defaultContainerPython
+	}
+
+	resolvedImage := *image
+	if resolvedImage == "" {
+		resolvedImage = savedCfg.DockerImage
+	}
+	if resolvedImage == "" {
+		resolvedImage = rec.Experiment.Env["flakelab_docker_image"]
+	}
 
 	var sb sandbox.Sandbox = sandbox.NewLocal()
 	sbName := rec.Experiment.Env["flakelab_sandbox"]
 	if sbName == "docker" {
-		if *image == "" {
+		if resolvedImage == "" {
 			fmt.Fprintln(stderr, "flakelab replay: --image is required to replay a docker experiment")
 			return 2
 		}
 		sb = sandbox.NewDocker(sandbox.DockerConfig{
-			Image:     *image,
+			Image:     resolvedImage,
 			PluginDir: resolvedPluginDir,
 		})
 	}
 
-	runner := deps.runnerFactory(*pythonBin, resolvedPluginDir)
+	runner := deps.makeRunner(resolvedPython, resolvedContainerPython, resolvedPluginDir)
 	runRes, err := runner.Run(ctx, sb, constraints, adapter.RunRequest{
 		WorkDir:    resolvedWorkDir,
 		NodeIDs:    rec.Experiment.Order,
@@ -648,6 +744,9 @@ func sliceBefore(ids []string, target string) []string {
 
 func detectPluginDir(explicit, workDir string) string {
 	if explicit != "" {
+		if abs, err := filepath.Abs(explicit); err == nil {
+			return abs
+		}
 		return explicit
 	}
 	candidates := []string{

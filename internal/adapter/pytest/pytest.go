@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -46,6 +47,9 @@ type CommandSpec struct {
 	Args    []string
 	WorkDir string
 	Env     []string
+	// TempDir is the host temp directory holding order.txt and events.jsonl
+	// for Run invocations. Custom runners (such as Docker) can bind-mount it.
+	TempDir string
 }
 
 // CommandOutput captures the result of running a CommandSpec.
@@ -67,6 +71,12 @@ type Adapter struct {
 	// PluginDir is the directory containing the pytest_flakelab package.
 	// When set, it is prepended to PYTHONPATH.
 	PluginDir string
+	// ContainerPluginDir, when set, overrides PluginDir for PYTHONPATH inside
+	// a container (and avoids prepending host PYTHONPATH entries).
+	ContainerPluginDir string
+	// ContainerTempDir, when set, is the POSIX directory inside a container
+	// where the per-run TempDir is mounted for order.txt and events.jsonl.
+	ContainerTempDir string
 	// Runner executes subprocesses. Defaults to exec.CommandContext.
 	Runner CommandRunner
 }
@@ -149,14 +159,16 @@ func ExtractFiles(nodeIDs []string) []string {
 
 // Collect discovers pytest nodeids in req.WorkDir.
 func (a *Adapter) Collect(ctx context.Context, req adapter.CollectRequest) ([]string, error) {
-	args := []string{"-m", "pytest", "--collect-only", "-q"}
+	// Clear addopts so repo configs like "addopts = -q" do not stack with "-q"
+	// into "-qq" (which prints per-file counts instead of individual nodeids).
+	args := []string{"-m", "pytest", "--collect-only", "-q", "-o", "addopts="}
 	if req.Diagnostic {
 		args = append(args, disablePluginArgs()...)
 	}
 	args = append(args, req.ExtraArgs...)
 	args = append(args, req.Paths...)
 
-	env := buildEnv(req.Env, DefaultHashSeed, a.PluginDir)
+	env := a.buildEnv(req.Env, DefaultHashSeed)
 	out := a.runner()(ctx, CommandSpec{
 		Name:    a.pythonBin(),
 		Args:    args,
@@ -165,10 +177,14 @@ func (a *Adapter) Collect(ctx context.Context, req adapter.CollectRequest) ([]st
 	})
 	// Exit code 5 means "no tests collected", which is a valid empty result.
 	if out.ExitCode != 0 && out.ExitCode != 5 {
-		if out.Err != nil {
-			return nil, fmt.Errorf("pytest collect failed (exit %d): %w: %s", out.ExitCode, out.Err, strings.TrimSpace(out.Stderr))
+		detail := strings.TrimSpace(out.Stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(out.Stdout)
 		}
-		return nil, fmt.Errorf("pytest collect failed (exit %d): %s", out.ExitCode, strings.TrimSpace(out.Stderr))
+		if out.Err != nil {
+			return nil, fmt.Errorf("pytest collect failed (exit %d): %w: %s", out.ExitCode, out.Err, detail)
+		}
+		return nil, fmt.Errorf("pytest collect failed (exit %d): %s", out.ExitCode, detail)
 	}
 	return parseCollectedNodeIDs(out.Stdout), nil
 }
@@ -193,11 +209,23 @@ func (a *Adapter) Run(ctx context.Context, req adapter.RunRequest) (adapter.RunR
 	}
 	defer os.RemoveAll(tmpDir)
 
-	orderFile := filepath.Join(tmpDir, "order.txt")
-	jsonlFile := filepath.Join(tmpDir, "events.jsonl")
+	nodeIDs := req.NodeIDs
+	if a.ContainerTempDir != "" {
+		nodeIDs = normalizeNodeIDsForPOSIX(req.NodeIDs)
+	}
 
-	orderContent := strings.Join(req.NodeIDs, "\n") + "\n"
-	if err := os.WriteFile(orderFile, []byte(orderContent), 0o600); err != nil {
+	hostOrderFile := filepath.Join(tmpDir, "order.txt")
+	hostJSONLFile := filepath.Join(tmpDir, "events.jsonl")
+
+	cmdOrderFile := hostOrderFile
+	cmdJSONLFile := hostJSONLFile
+	if a.ContainerTempDir != "" {
+		cmdOrderFile = path.Join(a.ContainerTempDir, "order.txt")
+		cmdJSONLFile = path.Join(a.ContainerTempDir, "events.jsonl")
+	}
+
+	orderContent := strings.Join(nodeIDs, "\n") + "\n"
+	if err := os.WriteFile(hostOrderFile, []byte(orderContent), 0o644); err != nil {
 		return adapter.RunResult{}, fmt.Errorf("pytest run: write order file: %w", err)
 	}
 
@@ -215,16 +243,16 @@ func (a *Adapter) Run(ctx context.Context, req adapter.RunRequest) (adapter.RunR
 		args = append(args, "--flakelab-diagnostic")
 	}
 	args = append(args,
-		"--flakelab-order-file="+orderFile,
-		"--flakelab-jsonl="+jsonlFile,
+		"--flakelab-order-file="+cmdOrderFile,
+		"--flakelab-jsonl="+cmdJSONLFile,
 		"--flakelab-hashseed="+hashSeed,
 	)
 	args = append(args, req.ExtraArgs...)
 	// Pass only the files containing the requested nodeids to avoid unnecessary
 	// import-time pollution from unrelated test modules.
-	args = append(args, ExtractFiles(req.NodeIDs)...)
+	args = append(args, ExtractFiles(nodeIDs)...)
 
-	env := buildEnv(req.Env, hashSeed, a.PluginDir)
+	env := a.buildEnv(req.Env, hashSeed)
 
 	start := time.Now()
 	out := a.runner()(ctx, CommandSpec{
@@ -232,6 +260,7 @@ func (a *Adapter) Run(ctx context.Context, req adapter.RunRequest) (adapter.RunR
 		Args:    args,
 		WorkDir: req.WorkDir,
 		Env:     env,
+		TempDir: tmpDir,
 	})
 	elapsed := time.Since(start)
 
@@ -240,7 +269,7 @@ func (a *Adapter) Run(ctx context.Context, req adapter.RunRequest) (adapter.RunR
 		sawFinish bool
 		truncated bool
 	)
-	if f, openErr := os.Open(jsonlFile); openErr == nil {
+	if f, openErr := os.Open(hostJSONLFile); openErr == nil {
 		parsed, err := ParseJSONL(f)
 		_ = f.Close()
 		if err != nil {
@@ -385,6 +414,28 @@ func parseCollectedNodeIDs(stdout string) []string {
 	return ids
 }
 
+func normalizeNodeIDsForPOSIX(nodeIDs []string) []string {
+	out := make([]string, len(nodeIDs))
+	for i, id := range nodeIDs {
+		if idx := strings.Index(id, "::"); idx >= 0 {
+			out[i] = strings.ReplaceAll(id[:idx], "\\", "/") + id[idx:]
+		} else {
+			out[i] = strings.ReplaceAll(id, "\\", "/")
+		}
+	}
+	return out
+}
+
+func (a *Adapter) buildEnv(base []string, hashSeed string) []string {
+	if a.ContainerPluginDir != "" {
+		env := append([]string(nil), base...)
+		env = setEnv(env, "PYTHONHASHSEED", hashSeed)
+		env = setEnv(env, "PYTHONPATH", a.ContainerPluginDir)
+		return env
+	}
+	return buildEnv(base, hashSeed, a.PluginDir)
+}
+
 func buildEnv(base []string, hashSeed, pluginDir string) []string {
 	var env []string
 	if len(base) > 0 {
@@ -405,23 +456,21 @@ func buildEnv(base []string, hashSeed, pluginDir string) []string {
 }
 
 func getEnv(env []string, key string) string {
-	prefix := key + "="
 	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			return strings.TrimPrefix(entry, prefix)
+		if k, v, ok := strings.Cut(entry, "="); ok && strings.EqualFold(k, key) {
+			return v
 		}
 	}
 	return ""
 }
 
 func setEnv(env []string, key, value string) []string {
-	prefix := key + "="
 	out := make([]string, 0, len(env)+1)
 	replaced := false
 	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
+		if k, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(k, key) {
 			if !replaced {
-				out = append(out, prefix+value)
+				out = append(out, key+"="+value)
 				replaced = true
 			}
 			continue
@@ -429,7 +478,7 @@ func setEnv(env []string, key, value string) []string {
 		out = append(out, entry)
 	}
 	if !replaced {
-		out = append(out, prefix+value)
+		out = append(out, key+"="+value)
 	}
 	return out
 }

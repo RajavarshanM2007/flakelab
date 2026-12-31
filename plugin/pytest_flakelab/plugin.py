@@ -108,15 +108,18 @@ def _disable_conflicting_plugins(config: pytest.Config) -> None:
             pass
 
     # If options were already parsed, neutralize common plugin flags as well.
+    option = getattr(config, "option", None)
+    if option is None:
+        return
     for attr, value in (
         ("numprocesses", 0),
         ("reruns", 0),
         ("random_order", False),
         ("randomly_dont_reset_seed", True),
     ):
-        if hasattr(config.option, attr):
+        if hasattr(option, attr):
             try:
-                setattr(config.option, attr, value)
+                setattr(option, attr, value)
             except Exception:
                 pass
 
@@ -164,9 +167,11 @@ def _diagnostic_requested_in_args(args: List[str]) -> bool:
     return any(arg == p or arg.startswith(p + "=") for arg in args for p in prefixes)
 
 
-def pytest_cmdline_preparse(config: pytest.Config, args: List[str]) -> None:
+def pytest_load_initial_conftests(
+    early_config: pytest.Config, parser: pytest.Parser, args: List[str]
+) -> None:
     if _diagnostic_requested_in_args(args):
-        _disable_conflicting_plugins(config)
+        _disable_conflicting_plugins(early_config)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -263,6 +268,10 @@ class _FlakelabPlugin:
 
         for nodeid in self._order:
             item = by_nodeid.get(nodeid)
+            if item is None and "\\" in nodeid:
+                file_part, sep, rest = nodeid.partition("::")
+                normalized = file_part.replace("\\", "/") + sep + rest
+                item = by_nodeid.get(normalized)
             if item is None:
                 missing.append(nodeid)
                 continue

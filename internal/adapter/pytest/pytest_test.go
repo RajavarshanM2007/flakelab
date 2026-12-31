@@ -213,8 +213,10 @@ func TestRunDetectsOOMExit137WithoutFinish(t *testing.T) {
 }
 
 func TestCollectParsesNodeIDs(t *testing.T) {
+	var gotArgs []string
 	a := New("python3", "")
 	a.Runner = func(ctx context.Context, spec CommandSpec) CommandOutput {
+		gotArgs = spec.Args
 		return CommandOutput{
 			ExitCode: 0,
 			Stdout:   "tests/test_a.py::test_1\ntests/test_b.py::test_2\n\n2 tests collected in 0.03s\n",
@@ -227,5 +229,69 @@ func TestCollectParsesNodeIDs(t *testing.T) {
 	want := []string{"tests/test_a.py::test_1", "tests/test_b.py::test_2"}
 	if !reflect.DeepEqual(ids, want) {
 		t.Fatalf("Collect = %v, want %v", ids, want)
+	}
+	joined := strings.Join(gotArgs, " ")
+	if !strings.Contains(joined, "-o addopts=") {
+		t.Fatalf("expected '-o addopts=' in collect args to prevent -qq from repo pytest.ini, got: %v", gotArgs)
+	}
+}
+
+func TestRunUsesContainerPathsWhenConfigured(t *testing.T) {
+	var gotSpec CommandSpec
+	var gotOrder string
+	a := New("python3", `C:\host\plugin`)
+	a.ContainerPluginDir = "/opt/flakelab/plugin"
+	a.ContainerTempDir = "/tmp/flakelab"
+	a.Runner = func(ctx context.Context, spec CommandSpec) CommandOutput {
+		gotSpec = spec
+		orderBytes, err := os.ReadFile(spec.TempDir + "/order.txt")
+		if err != nil {
+			t.Fatalf("read order.txt: %v", err)
+		}
+		gotOrder = string(orderBytes)
+		if err := os.WriteFile(spec.TempDir+"/events.jsonl", []byte(`{"phase":"session_finish","outcome":"finished","exit_status":0}`+"\n"), 0o644); err != nil {
+			t.Fatalf("write jsonl: %v", err)
+		}
+		return CommandOutput{ExitCode: 0}
+	}
+
+	res, err := a.Run(context.Background(), adapter.RunRequest{
+		WorkDir:    `C:\host\repo`,
+		NodeIDs:    []string{`sub\test_env.py::test_polluter`, `sub\test_env.py::test_victim`},
+		HashSeed:   "0",
+		Diagnostic: true,
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if !res.SawFinish || res.FailureKind != adapter.FailureNone {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if got := getEnv(gotSpec.Env, "PYTHONPATH"); got != "/opt/flakelab/plugin" {
+		t.Fatalf("PYTHONPATH = %q, want /opt/flakelab/plugin", got)
+	}
+	if gotOrder != "sub/test_env.py::test_polluter\nsub/test_env.py::test_victim\n" {
+		t.Fatalf("unexpected order.txt content: %q", gotOrder)
+	}
+	joined := strings.Join(gotSpec.Args, " ")
+	for _, want := range []string{
+		"--flakelab-order-file=/tmp/flakelab/order.txt",
+		"--flakelab-jsonl=/tmp/flakelab/events.jsonl",
+		"sub/test_env.py",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in %q", want, joined)
+		}
+	}
+	if gotSpec.TempDir == "" {
+		t.Fatal("expected CommandSpec.TempDir to be populated")
+	}
+}
+
+func TestNormalizeNodeIDsForPOSIX(t *testing.T) {
+	got := normalizeNodeIDsForPOSIX([]string{`a\b\test_x.py::test_y[1\\2]`})
+	want := []string{`a/b/test_x.py::test_y[1\\2]`}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("normalizeNodeIDsForPOSIX = %v, want %v", got, want)
 	}
 }

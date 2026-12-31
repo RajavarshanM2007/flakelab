@@ -8,6 +8,15 @@ import (
 	"time"
 )
 
+const (
+	// DefaultPluginMountPath is the read-only path inside a Docker container
+	// where DockerConfig.PluginDir is mounted.
+	DefaultPluginMountPath = "/opt/flakelab/plugin"
+	// DefaultTempMountPath is the path inside a Docker container used for
+	// per-run order/JSONL temp files when mounted via WithExtraMounts.
+	DefaultTempMountPath = "/tmp/flakelab"
+)
+
 // CommandRunner executes a prepared command (such as "docker run ...").
 // Unit tests can replace this to inspect generated flags without a Docker daemon.
 type CommandRunner func(ctx context.Context, name string, args []string, workDir string, env []string) ExecResult
@@ -73,6 +82,16 @@ func (d *Docker) Name() string {
 	return "docker"
 }
 
+// WithExtraMounts returns a shallow copy of d with additional "-v" mounts appended.
+func (d *Docker) WithExtraMounts(mounts ...string) *Docker {
+	copyCfg := d.cfg
+	extra := make([]string, 0, len(d.cfg.ExtraMounts)+len(mounts))
+	extra = append(extra, d.cfg.ExtraMounts...)
+	extra = append(extra, mounts...)
+	copyCfg.ExtraMounts = extra
+	return &Docker{cfg: copyCfg, runner: d.runner}
+}
+
 // Capabilities reports that Docker enforces CPU quota, memory cap, and network isolation.
 func (d *Docker) Capabilities() Capabilities {
 	return Capabilities{
@@ -114,7 +133,7 @@ func (d *Docker) BuildArgs(req ExecRequest) ([]string, error) {
 		args = append(args, "-v", hostWorkDir+":"+d.cfg.ContainerWorkDir, "-w", d.cfg.ContainerWorkDir)
 	}
 	if d.cfg.PluginDir != "" {
-		args = append(args, "-v", d.cfg.PluginDir+":/opt/flakelab/plugin:ro")
+		args = append(args, "-v", d.cfg.PluginDir+":"+DefaultPluginMountPath+":ro")
 	}
 	for _, m := range d.cfg.ExtraMounts {
 		if m != "" {

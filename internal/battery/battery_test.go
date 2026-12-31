@@ -289,3 +289,78 @@ func TestBatteryUnexplained(t *testing.T) {
 		}
 	})
 }
+
+func TestBatteryFailsOnInfraErrorInsteadOfPassing(t *testing.T) {
+	victim := "test_env_leak.py::test_victim_env_clean"
+	runner := &fakeRunner{
+		fn: func(sb sandbox.Sandbox, c sandbox.Constraints, req adapter.RunRequest) adapter.RunResult {
+			return adapter.RunResult{
+				ExitCode:    3,
+				SawFinish:   true,
+				FailureKind: adapter.FailureInfra,
+				Stderr:      "INTERNALERROR> PluginValidationError: unknown hook",
+			}
+		},
+	}
+	b := newTestBattery(runner, nil)
+	_, err := b.Diagnose(context.Background(), victim, nil, Config{AloneTrials: 2})
+	if err == nil {
+		t.Fatal("expected error on FailureInfra, got nil")
+	}
+}
+
+func TestPytestRunnerUsesContainerPythonForDocker(t *testing.T) {
+	var gotCmd string
+	var gotArgs []string
+	var gotEnv []string
+	dk := sandbox.NewDocker(sandbox.DockerConfig{
+		Image:     "flakelab-testbed",
+		PluginDir: "/host/plugin",
+		Runner: func(ctx context.Context, name string, args []string, workDir string, env []string) sandbox.ExecResult {
+			gotCmd = name
+			gotArgs = args
+			gotEnv = env
+			return sandbox.ExecResult{ExitCode: 0}
+		},
+	})
+	_ = gotEnv
+
+	r := NewPytestRunnerWithContainer("py", "python3", "/host/plugin")
+	_, err := r.Run(context.Background(), dk, sandbox.Constraints{}, adapter.RunRequest{
+		WorkDir:    "/host/repo",
+		NodeIDs:    []string{"test_env_leak.py::test_victim_env_clean"},
+		HashSeed:   "0",
+		Diagnostic: true,
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if gotCmd != "docker" {
+		t.Fatalf("expected docker binary, got %q", gotCmd)
+	}
+	foundPython3 := false
+	foundTempMount := false
+	foundContainerPP := false
+	for i, a := range gotArgs {
+		if a == "flakelab-testbed" && i+1 < len(gotArgs) && gotArgs[i+1] == "python3" {
+			foundPython3 = true
+		}
+		if a == "-v" && i+1 < len(gotArgs) && len(gotArgs[i+1]) > len(":/tmp/flakelab") {
+			if gotArgs[i+1][len(gotArgs[i+1])-len(":/tmp/flakelab"):] == ":/tmp/flakelab" {
+				foundTempMount = true
+			}
+		}
+		if a == "-e" && i+1 < len(gotArgs) && gotArgs[i+1] == "PYTHONPATH=/opt/flakelab/plugin" {
+			foundContainerPP = true
+		}
+	}
+	if !foundPython3 {
+		t.Fatalf("expected python3 after image name in docker args: %v", gotArgs)
+	}
+	if !foundTempMount {
+		t.Fatalf("expected temp dir mount :/tmp/flakelab in docker args: %v", gotArgs)
+	}
+	if !foundContainerPP {
+		t.Fatalf("expected PYTHONPATH=/opt/flakelab/plugin in docker args: %v", gotArgs)
+	}
+}

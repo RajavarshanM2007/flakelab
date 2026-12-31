@@ -50,6 +50,28 @@ func TestDockerBuildArgsFlagsAndMounts(t *testing.T) {
 	}
 }
 
+func TestDockerWithExtraMountsDoesNotMutateOriginal(t *testing.T) {
+	base := NewDocker(DockerConfig{
+		Image:       "flakelab-testbed",
+		ExtraMounts: []string{"/a:/a"},
+	})
+	derived := base.WithExtraMounts("/b:/b")
+	baseArgs, err := base.BuildArgs(ExecRequest{Command: "python3"})
+	if err != nil {
+		t.Fatalf("base BuildArgs: %v", err)
+	}
+	derivedArgs, err := derived.BuildArgs(ExecRequest{Command: "python3"})
+	if err != nil {
+		t.Fatalf("derived BuildArgs: %v", err)
+	}
+	if strings.Contains(strings.Join(baseArgs, " "), "/b:/b") {
+		t.Fatalf("base args were mutated: %v", baseArgs)
+	}
+	if !strings.Contains(strings.Join(derivedArgs, " "), "/b:/b") {
+		t.Fatalf("derived args missing extra mount: %v", derivedArgs)
+	}
+}
+
 func TestDockerBuildArgsValidation(t *testing.T) {
 	d := NewDocker(DockerConfig{})
 	if _, err := d.BuildArgs(ExecRequest{Command: "pytest"}); err == nil {

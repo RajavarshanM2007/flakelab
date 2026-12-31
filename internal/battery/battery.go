@@ -41,20 +41,23 @@ const (
 
 // Config controls the 4-stage experiment pipeline.
 type Config struct {
-	RunID         string        `json:"run_id"`
-	WorkDir       string        `json:"work_dir"`
-	HashSeed      string        `json:"hash_seed"`
-	AloneTrials   int           `json:"alone_trials"`
-	CPUTrials     int           `json:"cpu_trials"`
-	NetTrials     int           `json:"net_trials"`
-	CPUQuota      float64       `json:"cpu_quota"`
-	MemoryLimit   string        `json:"memory_limit,omitempty"`
-	Timeout       time.Duration `json:"timeout,omitempty"`
-	DDMinBudget   int           `json:"ddmin_budget,omitempty"`
-	MinEffectSize float64       `json:"min_effect_size"`
-	ReproRate     float64       `json:"repro_rate"`
-	MaxMissProb   float64       `json:"max_miss_prob"`
-	Diagnostic    bool          `json:"diagnostic"`
+	RunID              string        `json:"run_id"`
+	WorkDir            string        `json:"work_dir"`
+	HashSeed           string        `json:"hash_seed"`
+	PythonBin          string        `json:"python_bin,omitempty"`
+	ContainerPythonBin string        `json:"container_python_bin,omitempty"`
+	DockerImage        string        `json:"docker_image,omitempty"`
+	AloneTrials        int           `json:"alone_trials"`
+	CPUTrials          int           `json:"cpu_trials"`
+	NetTrials          int           `json:"net_trials"`
+	CPUQuota           float64       `json:"cpu_quota"`
+	MemoryLimit        string        `json:"memory_limit,omitempty"`
+	Timeout            time.Duration `json:"timeout,omitempty"`
+	DDMinBudget        int           `json:"ddmin_budget,omitempty"`
+	MinEffectSize      float64       `json:"min_effect_size"`
+	ReproRate          float64       `json:"repro_rate"`
+	MaxMissProb        float64       `json:"max_miss_prob"`
+	Diagnostic         bool          `json:"diagnostic"`
 }
 
 func (c Config) withDefaults() Config {
@@ -93,26 +96,59 @@ type TestRunner interface {
 // NewPytestRunner returns a TestRunner backed by the pytest adapter and executing
 // pytest through the provided Sandbox backend.
 func NewPytestRunner(pythonBin, pluginDir string) TestRunner {
-	return pytestRunner{pythonBin: pythonBin, pluginDir: pluginDir}
+	return pytestRunner{pythonBin: pythonBin, containerPythonBin: "python3", pluginDir: pluginDir}
+}
+
+// NewPytestRunnerWithContainer returns a TestRunner that uses pythonBin for
+// local execution and containerPythonBin (default "python3") inside Docker.
+func NewPytestRunnerWithContainer(pythonBin, containerPythonBin, pluginDir string) TestRunner {
+	if containerPythonBin == "" {
+		containerPythonBin = "python3"
+	}
+	return pytestRunner{
+		pythonBin:          pythonBin,
+		containerPythonBin: containerPythonBin,
+		pluginDir:          pluginDir,
+	}
 }
 
 type pytestRunner struct {
-	pythonBin string
-	pluginDir string
+	pythonBin          string
+	containerPythonBin string
+	pluginDir          string
 }
 
 func (r pytestRunner) Run(ctx context.Context, sb sandbox.Sandbox, constraints sandbox.Constraints, req adapter.RunRequest) (adapter.RunResult, error) {
 	if sb == nil {
 		sb = sandbox.NewLocal()
 	}
-	a := pytest.New(r.pythonBin, r.pluginDir)
+	pyBin := r.pythonBin
+	if sb.Name() == "docker" {
+		if r.containerPythonBin != "" {
+			pyBin = r.containerPythonBin
+		} else {
+			pyBin = "python3"
+		}
+	}
+	a := pytest.New(pyBin, r.pluginDir)
+	if sb.Name() == "docker" {
+		if r.pluginDir != "" {
+			a.ContainerPluginDir = sandbox.DefaultPluginMountPath
+		}
+		a.ContainerTempDir = sandbox.DefaultTempMountPath
+	}
 	a.Runner = func(ctx context.Context, spec pytest.CommandSpec) pytest.CommandOutput {
 		env := spec.Env
-		// Avoid forwarding full host environment into containers.
+		execSB := sb
+		// Avoid forwarding full host environment into containers and mount the
+		// per-run temp directory so order.txt and events.jsonl are shared.
 		if sb.Name() == "docker" {
 			env = filterContainerEnv(env)
+			if dk, ok := sb.(*sandbox.Docker); ok && spec.TempDir != "" {
+				execSB = dk.WithExtraMounts(spec.TempDir + ":" + sandbox.DefaultTempMountPath)
+			}
 		}
-		res, err := sb.Exec(ctx, sandbox.ExecRequest{
+		res, err := execSB.Exec(ctx, sandbox.ExecRequest{
 			Command:     spec.Name,
 			Args:        spec.Args,
 			WorkDir:     spec.WorkDir,
@@ -279,6 +315,15 @@ func (b *Battery) Diagnose(ctx context.Context, victim string, prefix []string, 
 				"flakelab_config":     string(cfgJSON),
 				"flakelab_constraints": string(constraintsJSON),
 			}
+			if cfg.PythonBin != "" {
+				envMeta["flakelab_python"] = cfg.PythonBin
+			}
+			if cfg.ContainerPythonBin != "" {
+				envMeta["flakelab_container_python"] = cfg.ContainerPythonBin
+			}
+			if cfg.DockerImage != "" {
+				envMeta["flakelab_docker_image"] = cfg.DockerImage
+			}
 			exp := store.Experiment{
 				ID:           expID,
 				RunID:        cfg.RunID,
@@ -315,6 +360,16 @@ func (b *Battery) Diagnose(ctx context.Context, victim string, prefix []string, 
 			}
 		}
 		res.ExperimentIDs = append(res.ExperimentIDs, expID)
+		if runRes.FailureKind == adapter.FailureInfra && !runRes.HasFailure(victim) {
+			detail := strings.TrimSpace(runRes.Stderr)
+			if detail == "" {
+				detail = strings.TrimSpace(runRes.Stdout)
+			}
+			if len(detail) > 600 {
+				detail = detail[:600] + "..."
+			}
+			return runRes, false, fmt.Errorf("pytest infrastructure error during stage %s (exit %d, exp %s): %s", stage, runRes.ExitCode, expID, detail)
+		}
 		return runRes, failed, nil
 	}
 
