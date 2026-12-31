@@ -1,9 +1,16 @@
 # Compiled binaries
 /flakelab
 /flakelab.exe
+/desktop/flakelab-desktop
+/desktop/flakelab-desktop.exe
+/dist/
 *.exe
 *.out
 *.test
+
+# Frontend dependencies & build output
+desktop/frontend/node_modules/
+desktop/frontend/dist/
 
 # Local SQLite databases
 *.db

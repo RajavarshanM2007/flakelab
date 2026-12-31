@@ -99,6 +99,39 @@ Every verdict prints a `flakelab replay <experiment-id>` command backed by the e
 ./flakelab quarantine release test_env_leak.py::test_victim_env_clean --reason "fixed in #123"
 ```
 
+## Desktop App (Dark Developer Workbench)
+
+`flakelab` includes a native desktop workbench (`desktop/`) built with **Wails v3 + React + TypeScript + Tailwind CSS**. It wraps the existing Go backend (`internal/battery`, `internal/store`, `internal/sandbox`, `internal/adapter/pytest`) through a thin `FlakelabService` bridge (`desktop/service.go`) with zero modifications to the core backend logic.
+
+### Key Features
+- **New Run Launcher & Advanced Options:** Configure `victim nodeid`, `workdir`, `local` / `docker` sandbox toggle, `python`, `budget`, and `trials`, plus collapsible Advanced Options (`--container-python`, `--image`, `--plugin-dir`, `--prefix-file`, `hashseed`).
+- **Verdict & Evidence Panel:** Distinct banners for `order-dependent` (with a `Polluter → Victim` execution trace for both single polluters and `ddmin` pairs), `broken`, `brittle`, `cpu-sensitive`, `network-dependent`, `unexplained`, and `infra` errors (exit code + trimmed stderr/stdout snippet).
+- **95% Wilson CI Confidence Bars:** Side-by-side stage comparisons (`alone` vs. `order`, `cpu`, `net`) showing `x/y failed`, Wilson confidence bounds, and `[local]` / `[docker]` tags.
+- **One-Click Replay Verification:** Copyable `flakelab replay <id>` pill, one-click **Replay** button, and side-by-side **Original vs. Replay** comparison (`reproduced`, `exit`, `kind`, `sandbox`, `hashseed`, and `matched=true/false`).
+- **SQLite-Backed History View:** Searchable, filterable table of persisted runs (`Victim`, `Verdict`, `Sandbox`, `Alone`, `Order`, `95% CI`) with **Load** and **Replay** actions.
+- **Logs & Artifacts + Live Log Drawer:** Inspect persisted JSONL phase events (`attempts` table) and raw stdout/stderr per experiment, alongside a collapsible bottom terminal drawer streaming real-time progress and Docker/local output.
+
+### Build & Run Desktop App
+
+```sh
+# 1. Run desktop service tests
+go -C desktop test ./...
+
+# 2. Build the React + TypeScript + Tailwind frontend
+npm --prefix desktop/frontend install
+npm --prefix desktop/frontend run build
+
+# 3. Compile the Wails v3 desktop binary
+go -C desktop build -o flakelab-desktop.exe .
+```
+
+### Screenshots
+
+<!-- Drop screenshots into docs/screenshots/ using these filenames -->
+| New Run & Live Logs | History View | Verdict & Replay Verification |
+| --- | --- | --- |
+| ![New Run Workbench](docs/screenshots/workbench-new-run.png) | ![History View](docs/screenshots/workbench-history.png) | ![Verdict and Replay](docs/screenshots/workbench-verdict.png) |
+
 ## Verdicts
 
 flakelab frames every result as **reproducible evidence with confidence bounds** (95% Wilson score interval) rather than claiming deterministic proof.
