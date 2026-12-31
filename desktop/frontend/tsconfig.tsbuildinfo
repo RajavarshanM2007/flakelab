@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/components/bottomlogdrawer.tsx","./src/components/confidencebars.tsx","./src/components/historyview.tsx","./src/components/logsartifactstab.tsx","./src/components/replaycard.tsx","./src/components/settingsview.tsx","./src/components/verdictbanner.tsx"],"version":"5.8.3"}
